@@ -66,6 +66,12 @@ jobs:
           echo "OK: Semua file konfigurasi wajib tersedia."
 
       - name: Validate Docker Compose syntax
+        env:
+          POSTGRES_SUPERPASS: ci-dummy-value
+          POSTFIXADMIN_DB_PASS: ci-dummy-value
+          MAILUSER_DB_PASS: ci-dummy-value
+          ROUNDCUBE_DB_PASS: ci-dummy-value
+          ROUNDCUBE_DES_KEY: ci-dummy-24-char-key-000
         run: |
           docker compose --env-file .env.example config --quiet
           echo "OK: docker-compose.yml valid."
@@ -103,6 +109,12 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build custom Docker images (dovecot & postfix)
+        env:
+          POSTGRES_SUPERPASS: ci-dummy-value
+          POSTFIXADMIN_DB_PASS: ci-dummy-value
+          MAILUSER_DB_PASS: ci-dummy-value
+          ROUNDCUBE_DB_PASS: ci-dummy-value
+          ROUNDCUBE_DES_KEY: ci-dummy-24-char-key-000
         run: |
           docker compose --env-file .env.example build dovecot postfix
 
