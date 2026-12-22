@@ -1,0 +1,15 @@
+driver = pgsql
+connect = host=${DB_HOST} port=${DB_PORT} dbname=${DB_NAME} user=${DB_USER} password=${DB_PASS}
+
+# Cocok dengan $CONF['encrypt'] = 'php_crypt:SHA512:5000:{SHA512-CRYPT}' di PostfixAdmin
+default_pass_scheme = SHA512-CRYPT
+
+password_query = \
+  SELECT username AS user, password \
+  FROM mailbox \
+  WHERE username = '%u' AND active = true;
+
+user_query = \
+  SELECT 5000 AS uid, 5000 AS gid, '/var/vmail/%d/%n' AS home \
+  FROM mailbox \
+  WHERE username = '%u' AND active = true;

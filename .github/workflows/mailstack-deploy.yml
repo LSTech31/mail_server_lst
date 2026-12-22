@@ -1,0 +1,343 @@
+name: Mailstack CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mailstack-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  COMPOSE_FILE: docker-compose.yml
+
+jobs:
+  # ============================================================================
+  # 1. VALIDATE — Cek syntax Docker Compose, Shell script, PHP, & file wajib
+  # ============================================================================
+  validate:
+    name: Validate Configuration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure .env is not committed
+        run: |
+          if [ -f .env ]; then
+            echo "::error::File .env terdeteksi di repository! Hapus dari Git segera."
+            exit 1
+          fi
+          echo "OK: .env tidak ada di repository."
+
+      - name: Validate required template files exist
+        run: |
+          REQUIRED_FILES=(
+            "docker-compose.yml"
+            ".env.example"
+            "dovecot/Dockerfile"
+            "dovecot/entrypoint.sh"
+            "dovecot/dovecot.conf"
+            "dovecot/dovecot-sql.conf.ext"
+            "postfix/Dockerfile"
+            "postfix/entrypoint.sh"
+            "postfix/main.cf"
+            "postfix/master.cf"
+            "postfix/pgsql/domains.cf"
+            "postfix/pgsql/mailboxes.cf"
+            "postfix/pgsql/aliases.cf"
+            "postgres/init/01-init-databases.sh"
+            "roundcube/config/custom.inc.php"
+          )
+          for file in "${REQUIRED_FILES[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "::error::File wajib tidak ditemukan: $file"
+              exit 1
+            fi
+          done
+          echo "OK: Semua file konfigurasi wajib tersedia."
+
+      - name: Validate Docker Compose syntax
+        run: |
+          docker compose --env-file .env.example config --quiet
+          echo "OK: docker-compose.yml valid."
+
+      - name: Check bash syntax on shell scripts
+        run: |
+          for script in dovecot/entrypoint.sh postfix/entrypoint.sh postgres/init/01-init-databases.sh; do
+            bash -n "$script"
+            echo "OK: bash -n $script"
+          done
+
+      - name: Run shellcheck
+        run: |
+          shellcheck -S warning \
+            dovecot/entrypoint.sh \
+            postfix/entrypoint.sh \
+            postgres/init/01-init-databases.sh
+
+      - name: Validate Roundcube PHP config syntax
+        run: |
+          php -l roundcube/config/custom.inc.php
+
+  # ============================================================================
+  # 2. BUILD & TEST — Build image custom & uji render config Postfix/Dovecot/PG
+  # ============================================================================
+  build-and-test:
+    name: Build & Test Services
+    runs-on: ubuntu-latest
+    needs: validate
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build custom Docker images (dovecot & postfix)
+        run: |
+          docker compose --env-file .env.example build dovecot postfix
+
+      - name: Generate temporary self-signed TLS certificate for config tests
+        run: |
+          mkdir -p /tmp/mailstack-test-tls
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout /tmp/mailstack-test-tls/privkey.pem \
+            -out /tmp/mailstack-test-tls/fullchain.pem \
+            -days 1 \
+            -subj "/CN=mail.test.local"
+          chmod 644 /tmp/mailstack-test-tls/fullchain.pem /tmp/mailstack-test-tls/privkey.pem
+
+      - name: Test Dovecot config rendering & syntax (doveconf)
+        run: |
+          docker run --rm \
+            -v /tmp/mailstack-test-tls:/tmp/test-tls:ro \
+            -e DB_HOST=postgres \
+            -e DB_PORT=5432 \
+            -e DB_NAME=postfixadmin \
+            -e DB_USER=mailuser \
+            -e DB_PASS=testpass \
+            -e TLS_CERT_FILE=/tmp/test-tls/fullchain.pem \
+            -e TLS_KEY_FILE=/tmp/test-tls/privkey.pem \
+            --entrypoint bash \
+            mailstack-dovecot \
+            -c '
+              set -euo pipefail
+              envsubst '\''${TLS_CERT_FILE} ${TLS_KEY_FILE}'\'' \
+                < /etc/dovecot/dovecot.conf.template > /etc/dovecot/dovecot.conf
+              envsubst '\''${DB_HOST} ${DB_PORT} ${DB_NAME} ${DB_USER} ${DB_PASS}'\'' \
+                < /etc/dovecot/dovecot-sql.conf.ext.template > /etc/dovecot/dovecot-sql.conf.ext
+              chmod 640 /etc/dovecot/dovecot-sql.conf.ext
+              chown root:dovecot /etc/dovecot/dovecot-sql.conf.ext
+              doveconf -n > /dev/null
+              echo "OK: Dovecot config valid."
+            '
+
+      - name: Test Postfix config rendering & syntax (postfix check)
+        run: |
+          docker run --rm \
+            -v /tmp/mailstack-test-tls:/tmp/test-tls:ro \
+            -e MAIL_HOSTNAME=mail.test.local \
+            -e MAIL_DOMAIN=test.local \
+            -e DB_HOST=postgres \
+            -e DB_NAME=postfixadmin \
+            -e DB_USER=mailuser \
+            -e DB_PASS=testpass \
+            -e RELAY_HOST='[smtp-relay.brevo.com]:587' \
+            -e RELAY_USER=testuser \
+            -e RELAY_PASS=testpass \
+            -e TLS_CERT_FILE=/tmp/test-tls/fullchain.pem \
+            -e TLS_KEY_FILE=/tmp/test-tls/privkey.pem \
+            --entrypoint bash \
+            mailstack-postfix \
+            -c '
+              set -euo pipefail
+              mkdir -p /etc/postfix/pgsql /var/spool/postfix/private
+              envsubst '\''${MAIL_HOSTNAME} ${MAIL_DOMAIN} ${TLS_CERT_FILE} ${TLS_KEY_FILE}'\'' \
+                < /etc/postfix/main.cf.template > /etc/postfix/main.cf
+              for f in domains.cf mailboxes.cf aliases.cf; do
+                envsubst '\''${DB_HOST} ${DB_NAME} ${DB_USER} ${DB_PASS}'\'' \
+                  < "/etc/postfix/pgsql-templates/${f}" > "/etc/postfix/pgsql/${f}"
+                chmod 640 "/etc/postfix/pgsql/${f}"
+                chown root:postfix "/etc/postfix/pgsql/${f}"
+              done
+              postconf -e "relayhost = ${RELAY_HOST}"
+              echo "${RELAY_HOST} ${RELAY_USER}:${RELAY_PASS}" > /etc/postfix/sasl_passwd
+              chmod 600 /etc/postfix/sasl_passwd
+              postmap /etc/postfix/sasl_passwd
+              postconf -e "smtp_sasl_auth_enable = yes"
+              postconf -e "smtp_sasl_password_maps = hash:/etc/postfix/sasl_passwd"
+              postconf -e "smtp_sasl_security_options = noanonymous"
+              postconf -e "smtp_sasl_tls_security_options = noanonymous"
+              newaliases || true
+              postfix check
+              postconf -n > /dev/null
+              echo "OK: Postfix config valid."
+            '
+
+      - name: Test PostgreSQL init script
+        run: |
+          docker run -d --name mailstack-pg-test \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=testsuperpass \
+            -e POSTGRES_DB=postgres \
+            -e POSTFIXADMIN_DB=postfixadmin \
+            -e POSTFIXADMIN_DB_USER=postfixadmin \
+            -e POSTFIXADMIN_DB_PASS=testpfapass \
+            -e MAILUSER_DB_USER=mailuser \
+            -e MAILUSER_DB_PASS=testmailpass \
+            -e ROUNDCUBE_DB=roundcube \
+            -e ROUNDCUBE_DB_USER=roundcube \
+            -e ROUNDCUBE_DB_PASS=testrcpass \
+            -v "${{ github.workspace }}/postgres/init:/docker-entrypoint-initdb.d:ro" \
+            postgres:16-alpine
+
+          for i in $(seq 1 30); do
+            if docker exec mailstack-pg-test pg_isready -U postgres >/dev/null 2>&1; then
+              if docker exec mailstack-pg-test psql -U postgres -lqt | grep -qw postfixadmin && \
+                 docker exec mailstack-pg-test psql -U postgres -lqt | grep -qw roundcube; then
+                echo "OK: PostgreSQL init script berhasil membuat database & user."
+                exit 0
+              fi
+            fi
+            sleep 2
+          done
+
+          echo "::error::PostgreSQL init script gagal atau timeout."
+          docker logs mailstack-pg-test
+          exit 1
+
+      - name: Cleanup test containers & temp certs
+        if: always()
+        run: |
+          docker rm -f mailstack-pg-test >/dev/null 2>&1 || true
+          rm -rf /tmp/mailstack-test-tls
+
+  # ============================================================================
+  # 3. DEPLOY — Sinkronisasi file ke VPS via SSH & restart stack dengan aman
+  # ============================================================================
+  deploy:
+    name: Deploy to VPS
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    environment: "mail server"
+    concurrency:
+      group: mailstack-mail-server-deploy
+      cancel-in-progress: false
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '~/mailstack' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify required deployment secrets
+        run: |
+          MISSING=0
+          for var in VPS_HOST VPS_USER VPS_SSH_KEY; do
+            if [ -z "${!var}" ]; then
+              echo "::error::GitHub Secret ${var} belum diatur."
+              MISSING=1
+            fi
+          done
+          exit "$MISSING"
+
+      - name: Setup SSH key & known_hosts
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Sync project files to VPS (preserve .env & runtime data)
+        run: |
+          rsync -avz --delete \
+            -e "ssh -i ~/.ssh/id_deploy -p ${VPS_PORT} -o StrictHostKeyChecking=yes" \
+            --exclude '.git/' \
+            --exclude '.github/' \
+            --exclude '.env' \
+            --exclude '*.env.local' \
+            --exclude 'backups/' \
+            --exclude 'data/' \
+            --exclude '*.sql' \
+            --exclude '*.sql.gz' \
+            --exclude '*.bak' \
+            ./ "${VPS_USER}@${VPS_HOST}:${DEPLOY_PATH}/"
+
+      - name: Build, deploy & verify services on VPS
+        run: |
+          ssh -i ~/.ssh/id_deploy -p "$VPS_PORT" -o StrictHostKeyChecking=yes \
+            "${VPS_USER}@${VPS_HOST}" \
+            "DEPLOY_PATH='${DEPLOY_PATH}' bash -s" <<'REMOTE_EOF'
+          set -euo pipefail
+
+          # Expand leading ~ if present
+          DEPLOY_DIR="${DEPLOY_PATH/#\~/$HOME}"
+          cd "$DEPLOY_DIR"
+
+          if [ ! -f .env ]; then
+            echo "ERROR: File .env tidak ditemukan di ${DEPLOY_DIR}. Buat dari .env.example terlebih dahulu."
+            exit 1
+          fi
+
+          echo "==> Validating docker-compose.yml with production .env..."
+          docker compose config --quiet
+
+          echo "==> Pulling upstream images..."
+          docker compose pull postgres postfixadmin roundcube
+
+          echo "==> Building and starting mailstack containers..."
+          docker compose up -d --build --remove-orphans
+
+          echo "==> Waiting for core services (postgres, dovecot, postfix) to be healthy..."
+          for svc in postgres dovecot postfix; do
+            container="mailstack-${svc}"
+            for i in $(seq 1 30); do
+              status=$(docker inspect -f '{{.State.Health.Status}}' "$container" 2>/dev/null || echo "starting")
+              if [ "$status" = "healthy" ]; then
+                echo "OK: ${container} is healthy."
+                break
+              fi
+              if [ "$status" = "unhealthy" ]; then
+                echo "ERROR: ${container} is unhealthy!"
+                docker compose logs --tail=50 "$svc"
+                exit 1
+              fi
+              if [ "$i" -eq 30 ]; then
+                echo "ERROR: Timeout menunggu ${container} menjadi healthy (status terakhir: ${status})."
+                docker compose logs --tail=50 "$svc"
+                exit 1
+              fi
+              sleep 3
+            done
+          done
+
+          echo "==> Running post-deploy config checks..."
+          docker compose exec -T postfix postfix check
+          docker compose exec -T dovecot doveconf -n > /dev/null
+
+          echo "==> Current stack status:"
+          docker compose ps
+
+          echo "==> Pruning dangling images..."
+          docker image prune -f
+          REMOTE_EOF
+
+      - name: Cleanup SSH key
+        if: always()
+        run: |
+          rm -f ~/.ssh/id_deploy

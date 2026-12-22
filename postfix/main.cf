@@ -1,0 +1,50 @@
+# ==============================================================================
+# Postfix Main Configuration (Template)
+# Variabel ${...} dirender otomatis oleh entrypoint.sh saat container start.
+# ==============================================================================
+
+compatibility_level = 3.6
+smtpd_banner = $myhostname ESMTP $mail_name
+biff = no
+append_dot_mydomain = no
+readme_directory = no
+recipient_delimiter = +
+
+# --- Identitas Server ---
+myhostname = ${MAIL_HOSTNAME}
+mydomain = ${MAIL_DOMAIN}
+myorigin = ${MAIL_DOMAIN}
+mydestination = localhost.localdomain, localhost
+inet_interfaces = all
+inet_protocols = all
+mynetworks = 127.0.0.0/8 [::1]/128 172.16.0.0/12 192.168.0.0/16 10.0.0.0/8
+mailbox_size_limit = 0
+message_size_limit = 31457280
+
+# --- TLS Masuk (SMTPD) ---
+smtpd_tls_cert_file = ${TLS_CERT_FILE}
+smtpd_tls_key_file = ${TLS_KEY_FILE}
+smtpd_tls_security_level = may
+smtpd_tls_auth_only = yes
+smtpd_tls_protocols = >=TLSv1.2
+
+# --- TLS Keluar (SMTP) ---
+smtp_tls_CApath = /etc/ssl/certs
+smtp_tls_security_level = encrypt
+smtp_tls_session_cache_database = btree:${data_directory}/smtp_scache
+
+# --- SASL Auth via Dovecot Socket ---
+smtpd_sasl_type = dovecot
+smtpd_sasl_path = private/auth
+smtpd_sasl_auth_enable = no
+smtpd_relay_restrictions = permit_mynetworks permit_sasl_authenticated defer_unauth_destination
+
+# --- Virtual Mailbox via PostgreSQL (Skema PostfixAdmin) ---
+virtual_mailbox_domains = pgsql:/etc/postfix/pgsql/domains.cf
+virtual_mailbox_maps = pgsql:/etc/postfix/pgsql/mailboxes.cf
+virtual_alias_maps = pgsql:/etc/postfix/pgsql/aliases.cf
+virtual_transport = lmtp:unix:private/dovecot-lmtp
+
+# --- Alias Sistem ---
+alias_maps = hash:/etc/aliases
+alias_database = hash:/etc/aliases

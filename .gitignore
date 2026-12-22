@@ -1,0 +1,15 @@
+# Secrets & local env
+.env
+*.env.local
+
+# Backup & runtime data
+backups/
+data/
+*.sql
+*.sql.gz
+*.bak
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/settings.json
